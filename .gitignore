@@ -21,3 +21,5 @@ dist/
 # Ustawienia edytorów kodu
 .vscode/
 .idea/
+# Pamięć podręczna pytest
+.pytest_cache/
