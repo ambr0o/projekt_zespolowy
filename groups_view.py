@@ -1,5 +1,13 @@
-from PySide6.QtCore import Qt
+from datetime import date
+from html import escape
+
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -15,7 +23,107 @@ from PySide6.QtWidgets import (
 )
 
 import database
+from personal_view import format_date_pl, format_pln
+from settlement import minimize_transfers
 from theme import apply_card_shadow, get_safe_icon, theme_manager
+
+NO_GROUP_SELECTED_TEXT = "Wybierz grupę z tabeli powyżej, aby zobaczyć jej rachunki i rozliczenie."
+
+
+class AddGroupExpenseDialog(QDialog):
+    """Okno dodawania wspólnego rachunku: kto zapłacił i na kogo dzielimy kwotę po równo."""
+
+    def __init__(self, group_id: int, group_name: str, parent=None):
+        super().__init__(parent)
+        self.group_id = group_id
+
+        self.setWindowTitle("Nowy rachunek w grupie")
+        self.setMinimumWidth(440)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(14)
+        layout.setContentsMargins(22, 22, 22, 22)
+
+        header = QLabel(f"Nowy rachunek: {group_name}")
+        header.setObjectName("PageTitle")
+        header.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(header)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.amount_input = QLineEdit()
+        self.amount_input.setPlaceholderText("np. 120.00")
+
+        self.title_input = QLineEdit()
+        self.title_input.setPlaceholderText("np. Zakupy, Paliwo, Nocleg")
+
+        today = date.today()
+        self.date_input = QDateEdit()
+        self.date_input.setCalendarPopup(True)
+        self.date_input.setDate(QDate(today.year, today.month, today.day))
+        self.date_input.setDisplayFormat("dd-MM-yyyy")
+
+        members = database.get_group_members(group_id)
+
+        self.payer_combo = QComboBox()
+        for member_id, member_name in members:
+            self.payer_combo.addItem(member_name, member_id)
+
+        participants_box = QVBoxLayout()
+        participants_box.setSpacing(6)
+        self.participant_checkboxes: list[tuple[int, QCheckBox]] = []
+        for member_id, member_name in members:
+            checkbox = QCheckBox(member_name)
+            checkbox.setChecked(True)
+            participants_box.addWidget(checkbox)
+            self.participant_checkboxes.append((member_id, checkbox))
+
+        form.addRow("Kwota (zł):", self.amount_input)
+        form.addRow("Opis:", self.title_input)
+        form.addRow("Data:", self.date_input)
+        form.addRow("Zapłacił(a):", self.payer_combo)
+        form.addRow("Podziel na:", participants_box)
+        layout.addLayout(form)
+
+        split_hint = QLabel("Kwota zostanie podzielona po równo między zaznaczone osoby.")
+        split_hint.setObjectName("MutedText")
+        layout.addWidget(split_hint)
+
+        buttons_row = QHBoxLayout()
+        cancel_btn = QPushButton("Anuluj")
+        cancel_btn.clicked.connect(self.reject)
+
+        save_btn = QPushButton("Zapisz")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.setIcon(get_safe_icon("fa5s.check", "#ffffff"))
+        save_btn.clicked.connect(self.handle_save)
+
+        buttons_row.addStretch()
+        buttons_row.addWidget(cancel_btn)
+        buttons_row.addWidget(save_btn)
+        layout.addLayout(buttons_row)
+
+    def handle_save(self) -> None:
+        participant_ids = [
+            member_id
+            for member_id, checkbox in self.participant_checkboxes
+            if checkbox.isChecked()
+        ]
+        try:
+            database.add_group_expense(
+                group_id=self.group_id,
+                title=self.title_input.text(),
+                amount_str=self.amount_input.text(),
+                paid_by_member_id=self.payer_combo.currentData(),
+                participant_ids=participant_ids,
+                date_str=self.date_input.date().toString("yyyy-MM-dd"),
+            )
+        except ValueError as err:
+            QMessageBox.warning(self, "Błąd danych", str(err))
+            return
+
+        self.accept()
 
 
 class GroupsSplitWidget(QWidget):
@@ -115,6 +223,7 @@ class GroupsSplitWidget(QWidget):
             3, QHeaderView.ResizeMode.Stretch
         )
         self.groups_table.itemSelectionChanged.connect(self.handle_group_selected)
+        self.groups_table.setMinimumHeight(130)
         groups_list_layout.addWidget(self.groups_table)
 
         groups_actions_row = QHBoxLayout()
@@ -135,28 +244,86 @@ class GroupsSplitWidget(QWidget):
         details_layout.setContentsMargins(18, 16, 18, 16)
         details_layout.setSpacing(6)
 
+        details_header_row = QHBoxLayout()
         details_title = QLabel("Szczegóły i rozliczenia wybranej grupy")
         details_title.setObjectName("SectionTitle")
-        details_layout.addWidget(details_title)
+        details_header_row.addWidget(details_title)
+        details_header_row.addStretch()
 
-        self.selected_group_label = QLabel(
-            "Wybierz grupę z tabeli powyżej, aby zobaczyć jej skład."
-        )
+        self.add_expense_btn = QPushButton("Dodaj rachunek")
+        self.add_expense_btn.setObjectName("PrimaryBtn")
+        self.add_expense_btn.setIcon(get_safe_icon("fa5s.plus", "#ffffff"))
+        self.add_expense_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_expense_btn.clicked.connect(self.handle_add_expense)
+        details_header_row.addWidget(self.add_expense_btn)
+        details_layout.addLayout(details_header_row)
+
+        self.selected_group_label = QLabel(NO_GROUP_SELECTED_TEXT)
         self.selected_group_label.setWordWrap(True)
         details_layout.addWidget(self.selected_group_label)
 
-        next_step_hint = QLabel(
-            "Następny etap rozwoju tego modułu: dodawanie wspólnych rachunków "
-            "(kto zapłacił i na kogo dzielimy kwotę) oraz automatyczne wyliczanie długów."
+        self.expenses_table = QTableWidget()
+        self.expenses_table.setColumnCount(6)
+        self.expenses_table.setHorizontalHeaderLabels(
+            ["ID", "Data", "Opis", "Kwota", "Zapłacił(a)", "Podział"]
         )
-        next_step_hint.setWordWrap(True)
-        next_step_hint.setObjectName("MutedText")
-        details_layout.addWidget(next_step_hint)
+        self.expenses_table.setColumnHidden(0, True)
+        self.expenses_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.expenses_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.expenses_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.expenses_table.verticalHeader().setVisible(False)
+        expenses_header = self.expenses_table.horizontalHeader()
+        expenses_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        expenses_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        details_layout.addWidget(self.expenses_table, stretch=1)
 
-        right_layout.addWidget(details_card)
+        expenses_actions_row = QHBoxLayout()
+        self.delete_expense_btn = QPushButton("Usuń zaznaczony rachunek")
+        self.delete_expense_btn.setObjectName("DangerBtn")
+        self.delete_expense_btn.setIcon(get_safe_icon("fa5s.trash-alt", "#dc2626"))
+        self.delete_expense_btn.clicked.connect(self.handle_delete_expense)
+        expenses_actions_row.addWidget(self.delete_expense_btn)
+        expenses_actions_row.addStretch()
+        details_layout.addLayout(expenses_actions_row)
+
+        settlement_row = QHBoxLayout()
+        settlement_row.setSpacing(24)
+
+        balances_box = QVBoxLayout()
+        balances_box.setSpacing(4)
+        balances_title = QLabel("Bilans osób")
+        balances_title.setObjectName("SectionTitle")
+        self.balances_label = QLabel()
+        self.balances_label.setTextFormat(Qt.TextFormat.RichText)
+        self.balances_label.setAlignment(Qt.AlignmentFlag.AlignTop)
+        balances_box.addWidget(balances_title)
+        balances_box.addWidget(self.balances_label)
+        balances_box.addStretch()
+
+        transfers_box = QVBoxLayout()
+        transfers_box.setSpacing(4)
+        transfers_title = QLabel("Kto komu oddaje")
+        transfers_title.setObjectName("SectionTitle")
+        self.transfers_label = QLabel()
+        self.transfers_label.setTextFormat(Qt.TextFormat.RichText)
+        self.transfers_label.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.transfers_label.setWordWrap(True)
+        transfers_box.addWidget(transfers_title)
+        transfers_box.addWidget(self.transfers_label)
+        transfers_box.addStretch()
+
+        settlement_row.addLayout(balances_box, stretch=1)
+        settlement_row.addLayout(transfers_box, stretch=1)
+        details_layout.addLayout(settlement_row)
+
+        right_layout.addWidget(details_card, stretch=1)
         content_layout.addLayout(right_layout, stretch=1)
 
         main_layout.addLayout(content_layout)
+
+        self.selected_group_id: int | None = None
+        self.selected_group_name = ""
+
         theme_manager.theme_changed.connect(self.on_theme_changed)
         self.refresh_groups_table()
 
@@ -164,6 +331,8 @@ class GroupsSplitWidget(QWidget):
         self.add_member_btn.setIcon(get_safe_icon("fa5s.user-plus"))
         danger_color = theme_manager.get_colors()["DANGER_TEXT"]
         self.delete_group_btn.setIcon(get_safe_icon("fa5s.trash-alt", danger_color))
+        self.delete_expense_btn.setIcon(get_safe_icon("fa5s.trash-alt", danger_color))
+        self.refresh_group_details()
 
     def handle_add_member_to_draft(self) -> None:
         name = self.member_name_input.text().strip()
@@ -226,9 +395,6 @@ class GroupsSplitWidget(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             database.delete_group(group_id)
             self.refresh_groups_table()
-            self.selected_group_label.setText(
-                "Wybierz grupę z tabeli powyżej, aby zobaczyć jej skład."
-            )
 
     def handle_group_selected(self) -> None:
         selected_rows = self.groups_table.selectionModel().selectedRows()
@@ -236,16 +402,15 @@ class GroupsSplitWidget(QWidget):
             return
 
         row_index = selected_rows[0].row()
-        group_name = self.groups_table.item(row_index, 1).text()
-        members_str = self.groups_table.item(row_index, 3).text()
-        self.selected_group_label.setText(
-            f"Aktywna grupa: <b>{group_name}</b><br>Uczestnicy: {members_str}"
-        )
+        self.selected_group_id = int(self.groups_table.item(row_index, 0).text())
+        self.selected_group_name = self.groups_table.item(row_index, 1).text()
+        self.refresh_group_details()
 
     def refresh_groups_table(self) -> None:
         groups = database.get_all_groups()
         self.groups_table.setRowCount(len(groups))
 
+        selected_row: int | None = None
         for row_idx, (g_id, g_name, _created_at, members) in enumerate(groups):
             self.groups_table.setItem(row_idx, 0, QTableWidgetItem(str(g_id)))
             self.groups_table.setItem(row_idx, 1, QTableWidgetItem(g_name))
@@ -253,3 +418,122 @@ class GroupsSplitWidget(QWidget):
             count_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.groups_table.setItem(row_idx, 2, count_item)
             self.groups_table.setItem(row_idx, 3, QTableWidgetItem(", ".join(members)))
+            if g_id == self.selected_group_id:
+                selected_row = row_idx
+
+        # Po odświeżeniu wiersze mogą się przesunąć, więc zaznaczamy grupę po jej ID.
+        if selected_row is not None:
+            self.groups_table.selectRow(selected_row)
+            self.groups_table.scrollToItem(self.groups_table.item(selected_row, 1))
+        else:
+            self.groups_table.clearSelection()
+            self.selected_group_id = None
+            self.selected_group_name = ""
+            self.refresh_group_details()
+
+    # =========================================================
+    # WSPÓLNE RACHUNKI I ROZLICZENIE WYBRANEJ GRUPY
+    # =========================================================
+
+    def refresh_group_details(self) -> None:
+        has_group = self.selected_group_id is not None
+        self.add_expense_btn.setEnabled(has_group)
+        self.delete_expense_btn.setEnabled(has_group)
+
+        if self.selected_group_id is None:
+            self.selected_group_label.setText(NO_GROUP_SELECTED_TEXT)
+            self.expenses_table.setRowCount(0)
+            self.balances_label.setText(self._muted_html("Brak wybranej grupy."))
+            self.transfers_label.setText(self._muted_html("Brak wybranej grupy."))
+            return
+
+        members = database.get_group_members(self.selected_group_id)
+        expenses = database.get_group_expenses(self.selected_group_id)
+        balances = database.get_group_balances(self.selected_group_id)
+
+        member_names = ", ".join(escape(name) for _member_id, name in members)
+        self.selected_group_label.setText(
+            f"Aktywna grupa: <b>{escape(self.selected_group_name)}</b>"
+            f"<br>Uczestnicy: {member_names}"
+        )
+
+        self.expenses_table.setRowCount(len(expenses))
+        for row_idx, (e_id, date_str, title, amount_grosze, payer, count) in enumerate(
+            expenses
+        ):
+            split_text = "wszyscy" if count == len(members) else f"{count} z {len(members)} os."
+            self.expenses_table.setItem(row_idx, 0, QTableWidgetItem(str(e_id)))
+            self.expenses_table.setItem(row_idx, 1, QTableWidgetItem(format_date_pl(date_str)))
+            self.expenses_table.setItem(row_idx, 2, QTableWidgetItem(title))
+            self.expenses_table.setItem(row_idx, 3, QTableWidgetItem(format_pln(amount_grosze)))
+            self.expenses_table.setItem(row_idx, 4, QTableWidgetItem(payer))
+            self.expenses_table.setItem(row_idx, 5, QTableWidgetItem(split_text))
+
+        if not expenses:
+            hint = "Dodaj pierwszy rachunek, aby zobaczyć rozliczenie."
+            self.balances_label.setText(self._muted_html(hint))
+            self.transfers_label.setText(self._muted_html(hint))
+            return
+
+        balance_lines = [
+            f"{escape(name)}: {self._balance_html(balance)}" for _id, name, balance in balances
+        ]
+        self.balances_label.setText("<br>".join(balance_lines))
+
+        names_by_id = {member_id: name for member_id, name, _balance in balances}
+        transfers = minimize_transfers(
+            {member_id: balance for member_id, _name, balance in balances}
+        )
+        if not transfers:
+            self.transfers_label.setText(self._muted_html("Wszyscy są rozliczeni."))
+            return
+
+        transfer_lines = [
+            f"{escape(names_by_id[debtor])} → {escape(names_by_id[creditor])}: "
+            f"<b>{format_pln(amount)}</b>"
+            for debtor, creditor, amount in transfers
+        ]
+        self.transfers_label.setText("<br>".join(transfer_lines))
+
+    def _balance_html(self, balance_grosze: int) -> str:
+        if balance_grosze > 0:
+            color = "#10b981"
+        elif balance_grosze < 0:
+            color = "#ef4444"
+        else:
+            color = theme_manager.get_colors()["TEXT_MUTED"]
+        amount_text = format_pln(balance_grosze, show_plus=True)
+        return f'<span style="color: {color}; font-weight: bold;">{amount_text}</span>'
+
+    def _muted_html(self, text: str) -> str:
+        color = theme_manager.get_colors()["TEXT_MUTED"]
+        return f'<span style="color: {color};">{escape(text)}</span>'
+
+    def handle_add_expense(self) -> None:
+        if self.selected_group_id is None:
+            QMessageBox.information(self, "Informacja", "Najpierw wybierz grupę z tabeli.")
+            return
+
+        dialog = AddGroupExpenseDialog(self.selected_group_id, self.selected_group_name, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_group_details()
+
+    def handle_delete_expense(self) -> None:
+        selected_rows = self.expenses_table.selectionModel().selectedRows()
+        if not selected_rows:
+            QMessageBox.information(self, "Informacja", "Zaznacz rachunek do usunięcia.")
+            return
+
+        row_index = selected_rows[0].row()
+        expense_id = int(self.expenses_table.item(row_index, 0).text())
+        expense_title = self.expenses_table.item(row_index, 2).text()
+
+        reply = QMessageBox.question(
+            self,
+            "Potwierdzenie",
+            f"Czy na pewno usunąć rachunek '{expense_title}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            database.delete_group_expense(expense_id)
+            self.refresh_group_details()
