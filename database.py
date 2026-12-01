@@ -4,6 +4,8 @@ import os
 import sqlite3
 import sys
 
+from settlement import compute_balances, split_equally
+
 DEFAULT_EXPENSE_CATEGORIES = [
     ("Jedzenie", "#f97316", "fa5s.utensils"),
     ("Mieszkanie i rachunki", "#3b82f6", "fa5s.home"),
@@ -102,6 +104,31 @@ def init_db() -> None:
                 group_id INTEGER NOT NULL,
                 member_name TEXT NOT NULL,
                 FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
+            )
+        """)
+
+        # Wspólne rachunki grupy i udziały poszczególnych osób w każdym rachunku
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS group_expenses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                amount_grosze INTEGER NOT NULL,
+                paid_by_member_id INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE,
+                FOREIGN KEY (paid_by_member_id) REFERENCES group_members(id)
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS group_expense_shares (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                expense_id INTEGER NOT NULL,
+                member_id INTEGER NOT NULL,
+                share_grosze INTEGER NOT NULL,
+                FOREIGN KEY (expense_id) REFERENCES group_expenses(id) ON DELETE CASCADE,
+                FOREIGN KEY (member_id) REFERENCES group_members(id)
             )
         """)
 
@@ -495,3 +522,159 @@ def delete_group(group_id: int) -> None:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         conn.commit()
+
+
+# =========================================================
+# FUNKCJE MODUŁU 2: WSPÓLNE RACHUNKI I BILANS GRUPY
+# =========================================================
+
+
+def _parse_amount_to_grosze(amount_str: str) -> int:
+    """Zamienia tekst kwoty (np. '45,50' lub '1 200.00') na liczbę groszy."""
+    normalized = amount_str.strip().replace(" ", "").replace(",", ".")
+    try:
+        amount_decimal = Decimal(normalized)
+    except InvalidOperation as exc:
+        raise ValueError("Niepoprawny format kwoty (np. wpisz 45.50).") from exc
+
+    if not amount_decimal.is_finite():
+        raise ValueError("Niepoprawny format kwoty (np. wpisz 45.50).")
+
+    amount_grosze = int(round(amount_decimal * 100))
+    if amount_grosze <= 0:
+        raise ValueError("Kwota musi być większa od zera.")
+    return amount_grosze
+
+
+def get_group_members(group_id: int) -> list[tuple[int, str]]:
+    """Zwraca uczestników grupy jako (id, imię) w kolejności dodania."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, member_name FROM group_members WHERE group_id = ? ORDER BY id ASC",
+            (group_id,),
+        )
+        return cursor.fetchall()
+
+
+def add_group_expense(
+    group_id: int,
+    title: str,
+    amount_str: str,
+    paid_by_member_id: int,
+    participant_ids: list[int],
+    date_str: str,
+) -> int:
+    """Dodaje wspólny rachunek i dzieli jego kwotę po równo. Zwraca ID rachunku."""
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Podaj opis rachunku (np. Zakupy, Paliwo, Nocleg).")
+
+    amount_grosze = _parse_amount_to_grosze(amount_str)
+
+    try:
+        date.fromisoformat(date_str)
+    except ValueError as exc:
+        raise ValueError("Niepoprawna data rachunku.") from exc
+
+    if not participant_ids:
+        raise ValueError("Wybierz co najmniej jedną osobę do podziału rachunku.")
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM group_members WHERE group_id = ?", (group_id,))
+        group_member_ids = {row[0] for row in cursor.fetchall()}
+
+        if paid_by_member_id not in group_member_ids:
+            raise ValueError("Osoba płacąca nie należy do tej grupy.")
+        if any(member_id not in group_member_ids for member_id in participant_ids):
+            raise ValueError("Osoba wybrana do podziału nie należy do tej grupy.")
+
+        # Sortowanie po id: reszta groszy trafia zawsze do osób dodanych do grupy najwcześniej.
+        shares = split_equally(amount_grosze, sorted(participant_ids))
+
+        cursor.execute(
+            """
+            INSERT INTO group_expenses (group_id, title, amount_grosze, paid_by_member_id, date)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (group_id, clean_title, amount_grosze, paid_by_member_id, date_str),
+        )
+        expense_id = int(cursor.lastrowid)
+
+        cursor.executemany(
+            """
+            INSERT INTO group_expense_shares (expense_id, member_id, share_grosze)
+            VALUES (?, ?, ?)
+            """,
+            [(expense_id, member_id, share) for member_id, share in shares.items()],
+        )
+        conn.commit()
+        return expense_id
+
+
+def get_group_expenses(group_id: int) -> list[tuple[int, str, str, int, str, int]]:
+    """
+    Zwraca rachunki grupy od najnowszych:
+    (id, date, title, amount_grosze, payer_name, participants_count)
+    """
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT
+                e.id,
+                e.date,
+                e.title,
+                e.amount_grosze,
+                m.member_name,
+                COUNT(s.id) AS participants_count
+            FROM group_expenses e
+            JOIN group_members m ON m.id = e.paid_by_member_id
+            LEFT JOIN group_expense_shares s ON s.expense_id = e.id
+            WHERE e.group_id = ?
+            GROUP BY e.id, e.date, e.title, e.amount_grosze, m.member_name
+            ORDER BY e.date DESC, e.id DESC
+            """,
+            (group_id,),
+        )
+        return cursor.fetchall()
+
+
+def delete_group_expense(expense_id: int) -> None:
+    """Usuwa rachunek razem z udziałami osób."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM group_expenses WHERE id = ?", (expense_id,))
+        conn.commit()
+
+
+def get_group_balances(group_id: int) -> list[tuple[int, str, int]]:
+    """
+    Zwraca bilans każdego uczestnika grupy: (member_id, member_name, balance_grosze).
+    Bilans dodatni oznacza, że inni są tej osobie winni pieniądze, a ujemny, że ona komuś.
+    """
+    members = get_group_members(group_id)
+
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT e.id, e.paid_by_member_id, s.member_id, s.share_grosze
+            FROM group_expenses e
+            JOIN group_expense_shares s ON s.expense_id = e.id
+            WHERE e.group_id = ?
+            ORDER BY e.id ASC
+            """,
+            (group_id,),
+        )
+        rows = cursor.fetchall()
+
+    expenses: dict[int, tuple[int, dict[int, int]]] = {}
+    for expense_id, payer_id, member_id, share_grosze in rows:
+        if expense_id not in expenses:
+            expenses[expense_id] = (payer_id, {})
+        expenses[expense_id][1][member_id] = share_grosze
+
+    balances = compute_balances([member_id for member_id, _name in members], expenses.values())
+    return [(member_id, name, balances[member_id]) for member_id, name in members]
