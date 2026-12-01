@@ -317,6 +317,12 @@ QLineEdit:focus, QComboBox:focus, QDateEdit:focus {
     border: 1px solid #3b82f6;
 }
 
+QCheckBox {
+    color: __TEXT_PRIMARY__;
+    font-size: 13px;
+    spacing: 8px;
+}
+
 QComboBox::drop-down, QDateEdit::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: top right;
